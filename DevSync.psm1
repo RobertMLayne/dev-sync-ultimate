@@ -1,14 +1,12 @@
-<#  DevSync.psm1  ──────────────────────────────────────────────────
-    Bidirectional add‑only sync with safe collision handling.
+<#  DevSync.psm1  ────────────────────────────────────────────────
+    Bidirectional add-only sync with optional two-way replica.
     ▸ Adds missing files/folders on each side
     ▸ Never overwrites anything
-    ▸ Collisions (same path, diff hash or any hash missing)
-        – always copy A‑version into B   (…_from‑A.*)
-        – copy B‑version into A           (…_from‑B.*)
-            • when ‑ReplicateBoth is supplied **OR**
-            • when either side’s hash is missing
+    ▸ Collisions (same path, diff hash)
+        – default  : copy A-version into B   (…_from-A.*)
+        – -ReplicateBoth : also copy B-version into A (…_from-B.*)
     ▸ Clones ACLs for every new item
-    ▸ Built‑in ‑WhatIf / ‑Verbose / transcript
+    ▸ Built-in -WhatIf / -Verbose / transcript
 #>
 
 function DevSync {
@@ -22,10 +20,10 @@ function DevSync {
         [ValidateScript({Test-Path $_ -PathType Container})]
         [string]$SourceB,
 
-        [switch]$ReplicateBoth        # also copy B→A replicas
+        [switch]$ReplicateBoth          # also copy B→A replicas
     )
 
-    #── helpers ──────────────────────────────────────────────────────
+    #── helpers ─────────────────────────────────────────────────────────
     function Copy-Acl {
         param([string]$From,[string]$To)
         if ($PSCmdlet.ShouldProcess($To,'Clone ACL')) {
@@ -35,36 +33,14 @@ function DevSync {
     }
 
     function Get-FileTable {
-        <#
-            Returns an array of PSCustomObjects with:
-              RelPath – path relative to root
-              Full    – full path
-              Hash    – SHA‑256 hash or $null if hashing failed
-            Any hashing failure is tolerated; the file is still listed
-            but marked as "hash‑less".
-        #>
         param([string]$Root)
-
-        $results = @()
-
-        Get-ChildItem -Path $Root -Recurse -File -ErrorAction SilentlyContinue |
-            ForEach-Object {
-                try {
-                    $hashObj = Get-FileHash -Algorithm SHA256 -Path $_.FullName -ErrorAction Stop
-                    $hashVal = $hashObj.Hash
-                } catch {
-                    Write-Warning "Hashing failed → treating '$($_.FullName)' as hash‑less: $($_.Exception.Message)"
-                    $hashVal = $null
-                }
-
-                $results += [pscustomobject]@{
-                    RelPath = $_.FullName.Substring($Root.Length).TrimStart('\')
-                    Full    = $_.FullName
-                    Hash    = $hashVal
-                }
+        @(Get-ChildItem $Root -Recurse -File) | ForEach-Object {
+            [pscustomobject]@{
+                RelPath = $_.FullName.Substring($Root.Length).TrimStart('\')
+                Full    = $_.FullName
+                Hash    = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash
             }
-
-        return $results
+        }
     }
 
     function Copy-Replica {
@@ -85,7 +61,7 @@ function DevSync {
         Copy-Item $Row.Full $dest
         Copy-Acl  $Row.Full $dest
     }
-    #─────────────────────────────────────────────────────────────────
+    #───────────────────────────────────────────────────────────────────
 
     Set-StrictMode -Version Latest
     $ErrorActionPreference = 'Stop'
@@ -95,7 +71,7 @@ function DevSync {
     $tblA = @(Get-FileTable $SourceA)
     $tblB = @(Get-FileTable $SourceB)
 
-    #── 1  only in A  →  B ───────────────────────────────────────────
+    #── 1  only in A  →  B ─────────────────────────────────────────────
     foreach ($f in (Compare-Object $tblA $tblB -Property RelPath -PassThru |
                     Where-Object SideIndicator -eq '<=')) {
         $dest = Join-Path $SourceB $f.RelPath
@@ -104,7 +80,7 @@ function DevSync {
         Copy-Acl  $f.Full $dest
     }
 
-    #── 2  only in B  →  A ───────────────────────────────────────────
+    #── 2  only in B  →  A ─────────────────────────────────────────────
     foreach ($f in (Compare-Object $tblB $tblA -Property RelPath -PassThru |
                     Where-Object SideIndicator -eq '<=')) {
         $dest = Join-Path $SourceA $f.RelPath
@@ -113,28 +89,26 @@ function DevSync {
         Copy-Acl  $f.Full $dest
     }
 
-    #── 3  collision handling (hash diff OR any hash missing) ───────
+    #── 3a  collision  A-version → B ───────────────────────────────────
     $hashB = $tblB | Group-Object RelPath -AsHashTable -AsString
-
     foreach ($row in $tblA) {
-        if ($hashB.ContainsKey($row.RelPath)) {
-            # Select first matching row from B (there is normally only one)
-            $rowB = ($hashB[$row.RelPath] | Select-Object -First 1)
+        if ($hashB.ContainsKey($row.RelPath) -and
+            $hashB[$row.RelPath]        -and
+            ($row.Hash -ne $hashB[$row.RelPath].Hash)) {
 
-            $hashMissing   = ($row.Hash -eq $null -or $rowB.Hash -eq $null)
-            $hashDifferent = (-not $hashMissing) -and ($row.Hash -ne $rowB.Hash)
+            Copy-Replica -DestRoot $SourceB -Row $row -Tag 'from-A'
+        }
+    }
 
-            if ($hashMissing -or $hashDifferent) {
+    #── 3b  optional collision  B-version → A ──────────────────────────
+    if ($ReplicateBoth) {
+        $hashA = $tblA | Group-Object RelPath -AsHashTable -AsString
+        foreach ($row in $tblB) {
+            if ($hashA.ContainsKey($row.RelPath) -and
+                $hashA[$row.RelPath]        -and
+                ($row.Hash -ne $hashA[$row.RelPath].Hash)) {
 
-                # Always copy A‑version into B
-                Copy-Replica -DestRoot $SourceB -Row $row -Tag 'from-A'
-
-                # Copy B‑version back into A when:
-                #   • ‑ReplicateBoth supplied   OR
-                #   • either side lacks a hash
-                if ($ReplicateBoth -or $hashMissing) {
-                    Copy-Replica -DestRoot $SourceA -Row $rowB -Tag 'from-B'
-                }
+                Copy-Replica -DestRoot $SourceA -Row $row -Tag 'from-B'
             }
         }
     }
